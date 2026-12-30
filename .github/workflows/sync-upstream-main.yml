@@ -14,23 +14,92 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:
-      - name: Merge upstream without force and verify ancestry
+      - name: Guard upstream, sync main and rotate stable tags
         env:
           GH_TOKEN: ${{ github.token }}
-        shell: bash
+        shell: python
         run: |
-          set -euo pipefail
-          upstream=$(gh api repos/TNT-Likely/BeeCount/commits/main --jq .sha)
-          [[ "$upstream" =~ ^[0-9a-f]{40}$ ]]
-          repo="repos/$GITHUB_REPOSITORY"
-          check() {
-            gh api "$repo/compare/$upstream...main?per_page=1" --jq .behind_by
-          }
-          behind=$(check)
-          echo "Upstream $upstream; behind by $behind"
-          if [[ "$behind" != 0 ]]; then
-            gh api --method POST "$repo/merges" -f base=main -f head="$upstream" \
-              -f commit_message="Merge TNT-Likely/BeeCount main ($upstream)" --silent
-            [[ "$(check)" == 0 ]]
-          fi
-          echo "Verified main contains $upstream" >> "$GITHUB_STEP_SUMMARY"
+          import json, os, re, urllib.request as http
+          U = 'TNT-Likely/BeeCount'
+          F = 'lucifer988/BeeCount'
+
+          def api(repo, path='', method='GET', data=None):
+              req = http.Request('https://api.github.com/repos/' + repo + path,
+                  headers={'Authorization': 'Bearer ' + os.environ['GH_TOKEN'], 'Content-Type':'application/json'},
+                  method=method, data=None if data is None else json.dumps(data).encode())
+              with http.urlopen(req, timeout=40) as r:
+                  return json.loads(r.read() or b'null')
+
+          def require(ok, msg):
+              if not ok:
+                  raise SystemExit('Safety stop: ' + msg)
+
+          def version(t):
+              require(re.fullmatch(r'v?[0-9]+[.][0-9]+[.][0-9]+', t), 'unexpected version')
+              return tuple(map(int,t.lstrip('v').split('.')))
+
+          def ref(repo, name):
+              obj = api(repo, '/git/ref/' + name)['object']
+              if obj['type'] == 'tag':
+                  obj = api(repo, '/git/tags/' + obj['sha'])['object']
+              require(obj['type']=='commit', 'invalid commit')
+              return obj['sha']
+
+          def files(repo, sha):
+              tree = api(repo, '/git/trees/' + sha + '?recursive=1')
+              require(not tree['truncated'], 'incomplete file list')
+              return {i['path'] for i in tree['tree'] if i['type']=='blob' and i.get('size',0)>0}
+
+          def safe(before, after):
+              require({'lib/main.dart','pubspec.yaml'} <= after and len(after) >= 1500, 'missing application')
+              for prefix in ('','lib/','android/','ios/'):
+                  group = {p for p in before if p.startswith(prefix)}
+                  require(group and len(group-after) <= len(group)*0.15, 'mass removal: '+prefix)
+
+          def check_upstream():
+              repo = api(U)
+              require(repo['id']==1051440251 and repo['default_branch']=='main' and not repo['archived'], 'upstream identity or status')
+              tip = ref(U,'heads/main')
+              release = api(U,'/releases/latest')
+              require(not release['draft'] and not release['prerelease'], 'not stable')
+              name = release['tag_name']
+              version(name)
+              return tip, name, ref(U,'tags/'+name)
+
+          def contains(repo, base, tip):
+              return api(repo, '/compare/'+base+'...'+tip+'?per_page=1')['behind_by']==0
+
+          require(api(F)['id']==1218532084,'wrong fork')
+          tip, name, target = check_upstream()
+          current = ref(F,'heads/main')
+          old = api(F,'/tags?per_page=100')
+          require(len(old)<100,'review tag inventory')
+          tags = {t['name']:t['commit']['sha'] for t in old if re.fullmatch(r'v?[0-9]+[.][0-9]+[.][0-9]+',t['name'])}
+          for t, sha in tags.items():
+              if t==name:
+                  require(sha==target,'upstream retagged release')
+              else:
+                  require(version(t)<version(name),'version rollback')
+                  if (t,sha)!=('3.8.6','788ac4186ab0b196750080e4781f79fe10e544ae'):
+                      require(contains(U,sha,target),'unrelated release history')
+          require(contains(U,target,tip),'release outside main')
+          before = files(F,current)
+          safe(before, files(U,tip))
+          safe(before, files(U,target))
+          comparison = api(F,'/compare/'+tip+'...'+current+'?per_page=1')
+          if comparison['behind_by']:
+              require(comparison['ahead_by']<100 and contains(U,comparison['merge_base_commit']['sha'],tip),'review divergent history')
+              require(check_upstream()==(tip,name,target),'source changed')
+              api(F,'/merges','POST',{'base':'main','head':tip,'commit_message':'Merge TNT-Likely/BeeCount main '+tip})
+          require(contains(F,tip,ref(F,'heads/main')),'merge not confirmed')
+          if name not in tags:
+              api(F,'/git/refs','POST',{'ref':'refs/tags/'+name,'sha':target})
+          require(ref(F,'tags/'+name)==target,'new tag not verified')
+          for t, sha in tags.items():
+              if t==name:
+                  continue
+              require(check_upstream()==(tip,name,target),'upstream changed')
+              require(ref(F,'tags/'+name)==target and ref(F,'tags/'+t)==sha,'tag changed')
+              api(F,'/git/refs/tags/'+t,'DELETE')
+              print('Removed old tag', t)
+          print('Verified main',tip,'stable',name,target)
